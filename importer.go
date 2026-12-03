@@ -177,8 +177,12 @@ func runJob(j *job) error {
 	out := filepath.Join(dir, "out")
 	db := filepath.Join(dir, "library.db")
 	beet := func(args ...string) *exec.Cmd {
-		cmd := exec.Command("beet", append([]string{"-c", "/etc/beets/config.yaml", "-l", db, "-d", out}, args...)...)
-		cmd.Env = append(os.Environ(), "BEETSDIR="+dir, "HOME="+dir)
+		// Tags are parsed here, and a compressed one can unpack to any size, so
+		// the kernel caps beets' memory (KiB) and CPU time (seconds). OpenBLAS
+		// reserves address space per thread.
+		cmd := exec.Command("sh", append([]string{"-c", `ulimit -v 1048576 -t 3600 && exec beet "$@"`, "beet",
+			"-c", "/etc/beets/config.yaml", "-l", db, "-d", out}, args...)...)
+		cmd.Env = append(os.Environ(), "BEETSDIR="+dir, "HOME="+dir, "OPENBLAS_NUM_THREADS=1")
 		return cmd
 	}
 	if err := logRun(j, beet("import", in)); err != nil {
@@ -197,38 +201,52 @@ func runJob(j *job) error {
 	if err != nil {
 		return fmt.Errorf("beets ls: %w", err)
 	}
-	var paths []string
-	for _, p := range strings.Split(string(singles), "\n") {
-		if p != "" && !strings.HasPrefix(p, "Created database backup") {
-			paths = append(paths, p)
-		}
-	}
+	paths := strings.FieldsFunc(string(singles), func(r rune) bool { return r == '\n' })
 	if len(paths) > 0 {
 		if err := logRun(j, beet("rm", "-f", "album::^$")); err != nil {
 			return fmt.Errorf("beets rm: %w", err)
 		}
-		if err := logRun(j, beet(append([]string{"import", "-s"}, paths...)...)); err != nil {
+		// As a folder: beets unpacks a file named on its command line if it is
+		// also an archive, which a playable mp3 can be, past unzip's limits.
+		// The names carry nothing fromfolder would take for a tag.
+		dir := filepath.Join(dir, "singles")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return err
+		}
+		for i, p := range paths {
+			if err := os.Rename(p, filepath.Join(dir, fmt.Sprintf("track-%d%s", i, filepath.Ext(p)))); err != nil {
+				return err
+			}
+		}
+		if err := logRun(j, beet("import", "-s", dir)); err != nil {
 			return fmt.Errorf("beets single tracks: %w", err)
 		}
 	}
-	listing, err := beet("ls", "-f", "$mb_trackid\x1f$albumartist\x1f$artist\x1f$album\x1f$title\x1f$path").Output()
+	// JSON, so that no tag can pass for another field or track.
+	listing, err := beet("export", "-l", "-f", "json", "-i", "mb_trackid,albumartist,artist,album,title,path").Output()
 	if err != nil {
-		return fmt.Errorf("beets ls: %w", err)
+		return fmt.Errorf("beets export: %w", err)
+	}
+	var files []struct {
+		MBID                                    string `json:"mb_trackid"`
+		AlbumArtist, Artist, Album, Title, Path string
+	}
+	if err := json.Unmarshal(listing, &files); err != nil {
+		return fmt.Errorf("beets export: %w", err)
 	}
 
 	// beets names a second copy "<name>.1.mp3"; shorter paths first keeps
 	// the unsuffixed one.
-	lines := strings.Split(strings.TrimSpace(string(listing)), "\n")
-	sort.SliceStable(lines, func(a, b int) bool { return len(lines[a]) < len(lines[b]) })
+	sort.SliceStable(files, func(a, b int) bool { return len(files[a].Path) < len(files[b].Path) })
 	seen := map[string]bool{}
 	albums := map[string]string{} // out/ album folder -> library folder
-	for _, line := range lines {
-		f := strings.Split(line, "\x1f")
-		if len(f) != 6 {
+	for _, f := range files {
+		t := track{mbid: f.MBID, albumArtist: f.AlbumArtist, artist: f.Artist, album: f.Album, title: f.Title}
+		rel, err := filepath.Rel(out, f.Path)
+		if err != nil || !filepath.IsLocal(rel) {
+			j.skip(f.Path, "outside the import folder")
 			continue
 		}
-		t := track{mbid: f[0], albumArtist: f[1], artist: f[2], album: f[3], title: f[4]}
-		rel, _ := filepath.Rel(out, f[5])
 		key := strings.ToLower(t.artist + "\x1f" + t.album + "\x1f" + t.title)
 		switch dup, err := inLibrary(j.token, t); {
 		case err != nil:
@@ -242,14 +260,14 @@ func runJob(j *job) error {
 		}
 		seen[key], seen[t.mbid] = true, true
 		dst := filepath.Join(j.lib.Path, rel)
-		if err := moveFile(f[5], dst); errors.Is(err, os.ErrExist) {
+		if err := moveFile(f.Path, dst); errors.Is(err, os.ErrExist) {
 			j.skip(rel, "a file with that name is already in the library")
 			continue
 		} else if err != nil {
 			return err
 		}
-		if _, ok := albums[filepath.Dir(f[5])]; !ok {
-			albums[filepath.Dir(f[5])] = filepath.Dir(dst)
+		if _, ok := albums[filepath.Dir(f.Path)]; !ok {
+			albums[filepath.Dir(f.Path)] = filepath.Dir(dst)
 			jobsMu.Lock()
 			j.Targets = append(j.Targets, filepath.Dir(rel))
 			jobsMu.Unlock()
@@ -376,17 +394,17 @@ func logRun(j *job, cmd *exec.Cmd) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	sc := bufio.NewScanner(out)
-	for sc.Scan() {
-		// Each job's fresh database logs beets' schema migrations.
-		if strings.HasPrefix(sc.Text(), "Created database backup") {
-			continue
-		}
+	// Read to the end whatever the line length: beets blocks on a full pipe.
+	// The log keeps what fits the reader's buffer.
+	r := bufio.NewReader(out)
+	rest := false
+	for line, more, err := r.ReadLine(); err == nil; line, more, err = r.ReadLine() {
 		jobsMu.Lock()
-		if len(j.Log) < maxLogLines {
-			j.Log = append(j.Log, sc.Text())
+		if !rest && len(j.Log) < maxLogLines {
+			j.Log = append(j.Log, string(line))
 		}
 		jobsMu.Unlock()
+		rest = more
 	}
 	return cmd.Wait()
 }

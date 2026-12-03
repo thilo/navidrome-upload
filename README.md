@@ -166,6 +166,12 @@ overwritten.
   and `._*` are dropped. At most 5000 entries, and every unpacked byte counts
   against the quota and the 1 GiB file limit, whatever the archive declares,
   which stops zip bombs.
+- **Tags** are not trusted either. Control characters are removed from the tags
+  used for file names and lookups, which are cut at 500 characters. The
+  importer reads beets' results as JSON and refuses paths outside the import
+  folder. Audio files that are also archives are never unpacked, and each beets
+  run is limited to 1 GiB of memory and an hour of CPU time, so a compressed tag
+  cannot exhaust the host.
 - **File names** from the browser or a zip never become library paths; beets
   names the files from their tags.
 - **Container.** Non-root, read-only filesystem, no capabilities. It writes only
@@ -177,7 +183,8 @@ overwritten.
 go test ./...
 ```
 
-The Docker build runs it too.
+The Docker build runs it too, and the self-check in
+[beetsplug/fromfolder.py](beetsplug/fromfolder.py).
 
 ## License
 

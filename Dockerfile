@@ -15,6 +15,8 @@ FROM python:3.13-alpine
 RUN pip install --no-cache-dir beets==2.14.1
 COPY beets.yaml /etc/beets/config.yaml
 COPY beetsplug /etc/beets/beetsplug
+# The self-check at the end of the plugin.
+RUN python3 /etc/beets/beetsplug/fromfolder.py
 COPY --from=build /navidrome-upload /usr/local/bin/navidrome-upload
 # Must be able to write the music files; override with compose's user:.
 USER 1000:1000

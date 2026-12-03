@@ -25,12 +25,15 @@ paths:
   singleton: '%if{$artist,$artist,Unknown Artist}/Unknown Album/$title'
   comp: 'Compilations/%if{$album,$album,Unknown Album}%aunique{}/%if{$track,$track }$title'
 
+# Each database is fresh; the backup's notice would go to stdout, into export's JSON.
+create_backup_before_migrations: no
+
 # Imports already run one at a time; one thread each keeps beets to one core.
 threaded: no
 
 # Since beets 2.x MusicBrainz matching is a plugin; a plugins list without it
 # imports everything as-is.
-plugins: fromfolder musicbrainz fetchart
+plugins: fromfolder musicbrainz fetchart export
 # fromfolder is this repo's beetsplug/fromfolder.py.
 pluginpath: /etc/beets/beetsplug
 

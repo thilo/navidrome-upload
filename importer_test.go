@@ -3,11 +3,14 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 var mp3 = append([]byte("ID3\x04\x00\x00\x00\x00\x00\x00"), make([]byte, 100)...)
@@ -99,5 +102,19 @@ func TestCleanPath(t *testing.T) {
 		if got != want {
 			t.Errorf("cleanPath(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// A line longer than any buffer must not leave the child blocked on its pipe.
+func TestLogRunLongLine(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	j := &job{}
+	cmd := exec.CommandContext(ctx, "sh", "-c", "head -c 1000000 /dev/zero | tr '\\0' x; echo; echo end")
+	if err := logRun(j, cmd); err != nil {
+		t.Fatal(err)
+	}
+	if len(j.Log) != 2 || j.Log[1] != "end" {
+		t.Errorf("got %d lines", len(j.Log))
 	}
 }
