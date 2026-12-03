@@ -204,7 +204,7 @@ func runJob(j *job) error {
 		}
 	}
 	if len(paths) > 0 {
-		if err := logRun(j, beet("rm", "-y", "album::^$")); err != nil {
+		if err := logRun(j, beet("rm", "-f", "album::^$")); err != nil {
 			return fmt.Errorf("beets rm: %w", err)
 		}
 		if err := logRun(j, beet(append([]string{"import", "-s"}, paths...)...)); err != nil {
