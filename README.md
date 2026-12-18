@@ -72,6 +72,8 @@ services:
       - ./music:/music
       - upload_staging:/staging
     read_only: true
+    # Above the 1 GiB each beets run may use.
+    mem_limit: 1536m
     tmpfs:
       - /tmp
     cap_drop: [ALL]
@@ -163,15 +165,16 @@ overwritten.
   type. Unfinished uploads expire after 24 hours.
 - **Zip archives.** Entries that would leave the target folder, links, nested
   zips, images and other non-audio files are skipped and listed; `__MACOSX/`
-  and `._*` are dropped. At most 5000 entries, and every unpacked byte counts
-  against the quota and the 1 GiB file limit, whatever the archive declares,
-  which stops zip bombs.
+  and `._*` are dropped. At most 5000 entries and 8 MiB of file list, and every
+  unpacked byte counts against the quota and the 1 GiB file limit, whatever the
+  archive declares, which stops zip bombs.
 - **Tags** are not trusted either. Control characters are removed from the tags
   used for file names and lookups, which are cut at 500 characters. The
   importer reads beets' results as JSON and refuses paths outside the import
   folder. Audio files that are also archives are never unpacked, and each beets
   run is limited to 1 GiB of memory and an hour of CPU time, so a compressed tag
-  cannot exhaust the host.
+  cannot exhaust memory. beets writes such a tag back unpacked, so an import
+  whose files grow by more than 512 MiB is stopped before any reach the library.
 - **File names** from the browser or a zip never become library paths; beets
   names the files from their tags.
 - **Container.** Non-root, read-only filesystem, no capabilities. It writes only

@@ -7,6 +7,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"embed"
 	"encoding/json"
@@ -30,6 +31,8 @@ import (
 var (
 	navidromeURL = envOr("NAVIDROME_URL", "http://navidrome:4533")
 	musicRoot    = strings.TrimSuffix(envOr("MUSIC_DIR", "/music"), "/") + "/"
+	uploadsDir   = "/staging/uploads"
+	jobsDir      = "/staging/jobs"
 )
 
 func envOr(key, def string) string {
@@ -40,8 +43,6 @@ func envOr(key, def string) string {
 }
 
 const (
-	uploadsDir = "/staging/uploads"
-	jobsDir    = "/staging/jobs"
 	// Uploads waiting for import plus the zips being unpacked share this.
 	stagingQuota = 2 << 30
 	maxFileSize  = 1 << 30
@@ -135,14 +136,22 @@ func preCreate(hook tusd.HookEvent) (tusd.HTTPResponse, tusd.FileInfoChanges, er
 	if kinds[strings.ToLower(filepath.Ext(up.MetaData["filename"]))] == "" {
 		return tusd.HTTPResponse{}, tusd.FileInfoChanges{}, tusd.NewError("ERR_TYPE", "only mp3, flac, m4a, ogg, opus and zip files", http.StatusUnsupportedMediaType)
 	}
-	createMu.Lock()
-	defer createMu.Unlock()
-	if stagingUsed()+up.Size > stagingQuota {
-		return tusd.HTTPResponse{}, tusd.FileInfoChanges{}, tusd.NewError("ERR_QUOTA", "upload space is full; import or wait for pending uploads", http.StatusInsufficientStorage)
-	}
 	// Keep only what the importer reads.
 	meta := tusd.MetaData{"filename": up.MetaData["filename"], "relativePath": up.MetaData["relativePath"]}
 	return tusd.HTTPResponse{}, tusd.FileInfoChanges{MetaData: meta}, nil
+}
+
+// quotaStore checks the staging quota here, not in preCreate, because tusd
+// creates the upload only after preCreate returns.
+type quotaStore struct{ filestore.FileStore }
+
+func (s quotaStore) NewUpload(ctx context.Context, info tusd.FileInfo) (tusd.Upload, error) {
+	createMu.Lock()
+	defer createMu.Unlock()
+	if stagingUsed()+info.Size > stagingQuota {
+		return nil, tusd.NewError("ERR_QUOTA", "upload space is full; import or wait for pending uploads", http.StatusInsufficientStorage)
+	}
+	return s.FileStore.NewUpload(ctx, info)
 }
 
 // stagingUsed counts uploads at their declared size, so space is reserved
@@ -155,7 +164,12 @@ func stagingUsed() int64 {
 			n += info.Size
 		}
 	}
-	filepath.WalkDir(jobsDir, func(_ string, d fs.DirEntry, err error) error {
+	return n + dirSize(jobsDir)
+}
+
+func dirSize(dir string) int64 {
+	var n int64
+	filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
 		if err == nil && d.Type().IsRegular() {
 			if fi, err := d.Info(); err == nil {
 				n += fi.Size()
@@ -230,6 +244,7 @@ func main() {
 	store := filestore.New(uploadsDir)
 	composer := tusd.NewStoreComposer()
 	store.UseIn(composer)
+	composer.UseCore(quotaStore{store})
 	filelocker.New(uploadsDir).UseIn(composer)
 	tus, err := tusd.NewHandler(tusd.Config{
 		BasePath:      "/upload/files/",

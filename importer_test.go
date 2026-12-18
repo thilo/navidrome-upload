@@ -5,25 +5,29 @@ import (
 	"bytes"
 	"context"
 	"io/fs"
-	"os"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/tus/tusd/v2/pkg/filestore"
+	tusd "github.com/tus/tusd/v2/pkg/handler"
 )
 
 var mp3 = append([]byte("ID3\x04\x00\x00\x00\x00\x00\x00"), make([]byte, 100)...)
 
-func writeZip(t *testing.T, add func(*zip.Writer)) string {
-	t.Helper()
-	p := filepath.Join(t.TempDir(), "a.zip")
-	f, _ := os.Create(p)
-	zw := zip.NewWriter(f)
+func makeZip(add func(*zip.Writer)) *bytes.Reader {
+	var b bytes.Buffer
+	zw := zip.NewWriter(&b)
 	add(zw)
 	zw.Close()
-	f.Close()
-	return p
+	return bytes.NewReader(b.Bytes())
 }
 
 func file(zw *zip.Writer, name string, mode fs.FileMode, body []byte) {
@@ -34,7 +38,7 @@ func file(zw *zip.Writer, name string, mode fs.FileMode, body []byte) {
 }
 
 func TestUnzip(t *testing.T) {
-	src := writeZip(t, func(zw *zip.Writer) {
+	src := makeZip(func(zw *zip.Writer) {
 		file(zw, "Album/01 ok.mp3", 0o644, mp3)
 		file(zw, "../../escape.mp3", 0o644, mp3)
 		file(zw, "/abs.mp3", 0o644, mp3)
@@ -50,7 +54,7 @@ func TestUnzip(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "out")
 	j := &job{}
 	budget := int64(1 << 20)
-	if err := unzip(j, src, dst, &budget); err != nil {
+	if err := unzip(j, src, src.Size(), dst, &budget); err != nil {
 		t.Fatal(err)
 	}
 	var got []string
@@ -71,14 +75,14 @@ func TestUnzip(t *testing.T) {
 }
 
 func TestUnzipBomb(t *testing.T) {
-	src := writeZip(t, func(zw *zip.Writer) {
+	src := makeZip(func(zw *zip.Writer) {
 		file(zw, "big.flac", 0o644, append([]byte("fLaC"), bytes.Repeat([]byte{0}, 4<<20)...))
 	})
-	if fi, _ := os.Stat(src); fi.Size() > 64<<10 {
-		t.Fatalf("test zip not compressed: %d bytes", fi.Size())
+	if src.Size() > 64<<10 {
+		t.Fatalf("test zip not compressed: %d bytes", src.Size())
 	}
 	budget := int64(1 << 20)
-	err := unzip(&job{}, src, filepath.Join(t.TempDir(), "out"), &budget)
+	err := unzip(&job{}, src, src.Size(), filepath.Join(t.TempDir(), "out"), &budget)
 	if err != errBudget {
 		t.Fatalf("got %v, want errBudget", err)
 	}
@@ -111,10 +115,72 @@ func TestLogRunLongLine(t *testing.T) {
 	defer cancel()
 	j := &job{}
 	cmd := exec.CommandContext(ctx, "sh", "-c", "head -c 1000000 /dev/zero | tr '\\0' x; echo; echo end")
-	if err := logRun(j, cmd); err != nil {
+	if err := logRun(j, cmd, t.TempDir(), 0); err != nil {
 		t.Fatal(err)
 	}
 	if len(j.Log) != 2 || j.Log[1] != "end" {
 		t.Errorf("got %d lines", len(j.Log))
+	}
+}
+
+func TestLogRunStopsGrowth(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", "-c", `head -c 2000 /dev/zero > "$0/grown"; exec sleep 60`, dir)
+	if err := logRun(&job{}, cmd, dir, 1000); err == nil {
+		t.Error("no error for a grown folder")
+	}
+	if ctx.Err() != nil {
+		t.Error("the command was not stopped")
+	}
+}
+
+func TestUnzipHugeFileList(t *testing.T) {
+	name := strings.Repeat("x", 60000)
+	src := makeZip(func(zw *zip.Writer) {
+		for range maxZipDir/len(name) + 1 {
+			file(zw, name, 0o644, nil)
+		}
+	})
+	j := &job{}
+	budget := int64(1 << 20)
+	if err := unzip(j, src, src.Size(), filepath.Join(t.TempDir(), "a"), &budget); err != nil {
+		t.Fatal(err)
+	}
+	if len(j.Skipped) != 1 || !strings.HasSuffix(j.Skipped[0], "file list too large") {
+		t.Errorf("skipped %d, want only the zip", len(j.Skipped))
+	}
+}
+
+func TestQuotaParallelCreates(t *testing.T) {
+	oldUploads, oldJobs := uploadsDir, jobsDir
+	defer func() { uploadsDir, jobsDir = oldUploads, oldJobs }()
+	uploadsDir, jobsDir = t.TempDir(), t.TempDir()
+	store := quotaStore{filestore.New(uploadsDir)}
+	var created atomic.Int64
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Go(func() {
+			if _, err := store.NewUpload(context.Background(), tusd.FileInfo{Size: maxFileSize}); err == nil {
+				created.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if n := created.Load(); n != stagingQuota/maxFileSize {
+		t.Errorf("created %d uploads, want %d", n, stagingQuota/maxFileSize)
+	}
+}
+
+func TestStartScanErrorHidesLogin(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	old := navidromeURL
+	defer func() { navidromeURL = old }()
+	navidromeURL = srv.URL
+	got := startScan(&job{scan: url.Values{"u": {"alice"}, "t": {"tokentoken"}, "s": {"saltsalt"}}})
+	if !strings.HasPrefix(got, "not started: ") || strings.Contains(got, "tokentoken") || strings.Contains(got, "saltsalt") {
+		t.Errorf("got %q", got)
 	}
 }
