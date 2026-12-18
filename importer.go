@@ -28,7 +28,10 @@ import (
 
 const (
 	maxZipEntries = 5000
+	maxZipDir     = 8 << 20 // bytes of a zip's file list
 	maxLogLines   = 300
+	// What beets may add to a job's folder: its database, covers, new tags.
+	maxJobGrowth = 512 << 20
 )
 
 type job struct {
@@ -176,6 +179,7 @@ func runJob(j *job) error {
 	// duplicate check then move on into the library.
 	out := filepath.Join(dir, "out")
 	db := filepath.Join(dir, "library.db")
+	limit := dirSize(dir) + maxJobGrowth
 	beet := func(args ...string) *exec.Cmd {
 		// Tags are parsed here, and a compressed one can unpack to any size, so
 		// the kernel caps beets' memory (KiB) and CPU time (seconds). OpenBLAS
@@ -185,12 +189,13 @@ func runJob(j *job) error {
 		cmd.Env = append(os.Environ(), "BEETSDIR="+dir, "HOME="+dir, "OPENBLAS_NUM_THREADS=1")
 		return cmd
 	}
-	if err := logRun(j, beet("import", in)); err != nil {
+	run := func(args ...string) error { return logRun(j, beet(args...), dir, limit) }
+	if err := run("import", in); err != nil {
 		return fmt.Errorf("beets: %w", err)
 	}
 	// An as-is import changes only beets' database; Navidrome reads the files,
 	// so write what fromfolder filled in.
-	if err := logRun(j, beet("write")); err != nil {
+	if err := run("write"); err != nil {
 		return fmt.Errorf("beets write: %w", err)
 	}
 	// Album matching needs an album; tracks that came without one are matched
@@ -203,7 +208,7 @@ func runJob(j *job) error {
 	}
 	paths := strings.FieldsFunc(string(singles), func(r rune) bool { return r == '\n' })
 	if len(paths) > 0 {
-		if err := logRun(j, beet("rm", "-f", "album::^$")); err != nil {
+		if err := run("rm", "-f", "album::^$"); err != nil {
 			return fmt.Errorf("beets rm: %w", err)
 		}
 		// As a folder: beets unpacks a file named on its command line if it is
@@ -218,7 +223,7 @@ func runJob(j *job) error {
 				return err
 			}
 		}
-		if err := logRun(j, beet("import", "-s", dir)); err != nil {
+		if err := run("import", "-s", dir); err != nil {
 			return fmt.Errorf("beets single tracks: %w", err)
 		}
 	}
@@ -302,7 +307,8 @@ func startScan(j *job) string {
 	}
 	resp, err := http.Get(navidromeURL + "/rest/startScan?" + q.Encode())
 	if err != nil {
-		return "not started: " + err.Error()
+		// Unwrapped: the outer error quotes the URL, which carries the login.
+		return fmt.Sprintf("not started: %v", errors.Unwrap(err))
 	}
 	defer resp.Body.Close()
 	var body struct {
@@ -388,12 +394,26 @@ func moveFile(src, dst string) error {
 	return os.Remove(src)
 }
 
-func logRun(j *job, cmd *exec.Cmd) error {
+// logRun runs cmd with its output in the job's log, and kills it once dir
+// holds more than limit bytes: beets writes compressed tags back unpacked, so
+// a small file can grow to any size.
+func logRun(j *job, cmd *exec.Cmd, dir string, limit int64) error {
 	out, _ := cmd.StdoutPipe()
 	cmd.Stderr = cmd.Stdout
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	done := make(chan struct{})
+	go func() {
+		for dirSize(dir) <= limit {
+			select {
+			case <-done:
+				return
+			case <-time.After(time.Second):
+			}
+		}
+		cmd.Process.Kill()
+	}()
 	// Read to the end whatever the line length: beets blocks on a full pipe.
 	// The log keeps what fits the reader's buffer.
 	r := bufio.NewReader(out)
@@ -406,7 +426,12 @@ func logRun(j *job, cmd *exec.Cmd) error {
 		jobsMu.Unlock()
 		rest = more
 	}
-	return cmd.Wait()
+	err := cmd.Wait()
+	close(done)
+	if dirSize(dir) > limit {
+		return errors.New("the tagged files take too much space")
+	}
+	return err
 }
 
 // stage puts one finished upload into the job's input folder: a zip is
@@ -448,7 +473,7 @@ func stage(j *job, data, in string, budget *int64) error {
 	}
 	if kind == "zip" {
 		dst := filepath.Join(in, strings.TrimSuffix(rel, filepath.Ext(rel)))
-		return unzip(j, data, dst, budget)
+		return unzip(j, f, fi.Size(), dst, budget)
 	}
 	dst := filepath.Join(in, rel)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
@@ -464,17 +489,33 @@ func stage(j *job, data, in string, budget *int64) error {
 
 var errBudget = errors.New("unpacked archive exceeds the free upload space")
 
+// cappedReader fails once more than left bytes are read.
+type cappedReader struct {
+	r    io.ReaderAt
+	left int64
+}
+
+func (c *cappedReader) ReadAt(p []byte, off int64) (int, error) {
+	if c.left -= int64(len(p)); c.left < 0 {
+		return 0, errors.New("file list too large")
+	}
+	return c.r.ReadAt(p, off)
+}
+
 // unzip writes only regular files with an accepted extension and matching
 // content, under dst. Entry names and declared sizes are not trusted: names go
 // through cleanPath, and every written byte is counted against the staging
 // budget, which stops zip bombs.
-func unzip(j *job, src, dst string, budget *int64) error {
-	zr, err := zip.OpenReader(src)
+func unzip(j *job, src io.ReaderAt, size int64, dst string, budget *int64) error {
+	// NewReader loads the whole file list before its entries can be counted,
+	// so it gets a limited read; the entries' contents are not limited here.
+	capped := &cappedReader{src, maxZipDir}
+	zr, err := zip.NewReader(capped, size)
 	if err != nil && !errors.Is(err, zip.ErrInsecurePath) {
-		j.skip(filepath.Base(dst)+".zip", "not a readable zip")
+		j.skip(filepath.Base(dst)+".zip", "not a readable zip: "+err.Error())
 		return nil
 	}
-	defer zr.Close()
+	capped.left = 1 << 62
 	if len(zr.File) > maxZipEntries {
 		j.skip(filepath.Base(dst)+".zip", fmt.Sprintf("more than %d entries", maxZipEntries))
 		return nil
