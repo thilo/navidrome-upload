@@ -20,7 +20,7 @@ Pre-release, tested with Navidrome 0.64.2.
   Title`; tracks without an album go to `Artist/Unknown Album/Title`. Matched
   albums get a `cover.jpg` from the Cover Art Archive.
 - No duplicates: a track already in any Navidrome library is not added again,
-  however it got there.
+  however it got there; or, with a box ticked, it replaces the old file.
 - A targeted scan: Navidrome scans only the folders an upload wrote, also when
   the page was closed meanwhile.
 - No accounts of its own: anyone logged in to Navidrome's web UI as an admin can
@@ -133,17 +133,18 @@ themselves or, for a MusicBrainz match, from the Cover Art Archive; image
 uploads are refused. The settings are in [beets.yaml](beets.yaml).
 
 Before a track moves into the library, the server asks Navidrome's song API
-whether it already has it, in any library:
+whether it already has it, in any library: the same title and album by the
+same artist or album artist. Such tracks are skipped and listed, as are repeats
+within one upload. Navidrome indexes everything in its music folder, so files
+copied there by other means count too, once Navidrome has scanned them. The
+same song on another album, such as a compilation, is not a duplicate: that
+album gets its own copy. A track without title and album tags is never
+matched; an existing file is still never overwritten.
 
-- the same MusicBrainz recording, or
-- the same title and album by the same artist or album artist.
-
-Such tracks are skipped and listed, as are repeats within one upload. Navidrome
-indexes everything in its music folder, so files copied there by other means
-count too, once Navidrome has scanned them. A different version of a song (a
-remaster, a live album) is not a duplicate. A track without title, album and
-MusicBrainz tags is never matched; an existing file is still never
-overwritten.
+With "Replace tracks already in a library" ticked, such tracks are imported
+anyway: the new file overwrites one at the same path, and every other file
+Navidrome lists as the same track is deleted once the new one is in place,
+whichever library holds it. The folders of deleted files are scanned too.
 
 ## Security model
 

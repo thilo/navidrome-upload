@@ -19,7 +19,8 @@
   <div id="ready" class="card" hidden>
     <label for="library">Library</label>
     <select id="library"></select>
-    <p class="hint">Audio files, folders or zip archives (mp3, flac, m4a, ogg, opus); no images. Cover art comes from the files or MusicBrainz. beets tags and sorts them into Artist/Album folders; tracks already in a library are skipped. An interrupted upload continues when you add the same file again.</p>
+    <label class="check"><input type="checkbox" id="replace"> Replace tracks already in a library</label>
+    <p class="hint">Audio files, folders or zip archives (mp3, flac, m4a, ogg, opus); no images. Cover art comes from the files or MusicBrainz. beets tags and sorts them into Artist/Album folders; tracks already in a library are skipped, or replace the old files when the box is ticked. An interrupted upload continues when you add the same file again.</p>
     <div id="drop"></div>
     <section id="imports"></section>
   </div>

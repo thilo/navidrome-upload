@@ -4,10 +4,12 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"errors"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -182,5 +184,43 @@ func TestStartScanErrorHidesLogin(t *testing.T) {
 	got := startScan(&job{scan: url.Values{"u": {"alice"}, "t": {"tokentoken"}, "s": {"saltsalt"}}})
 	if !strings.HasPrefix(got, "not started: ") || strings.Contains(got, "tokentoken") || strings.Contains(got, "saltsalt") {
 		t.Errorf("got %q", got)
+	}
+}
+
+func TestReplace(t *testing.T) {
+	lib := t.TempDir()
+	oldRoot := musicRoot
+	defer func() { musicRoot = oldRoot }()
+	musicRoot = filepath.Dir(lib) + "/"
+	write := func(p, body string) {
+		os.MkdirAll(filepath.Dir(p), 0o700)
+		os.WriteFile(p, []byte(body), 0o600)
+	}
+	src, dst := filepath.Join(t.TempDir(), "new.flac"), filepath.Join(lib, "A/B/01 T.flac")
+	write(src, "new")
+	write(dst, "old")
+	if err := moveFile(src, dst, false); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("without replace: %v", err)
+	}
+	if err := moveFile(src, dst, true); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(dst); string(b) != "new" {
+		t.Errorf("dst holds %q", b)
+	}
+	write(filepath.Join(lib, "A/B/01 T.mp3"), "old")
+	j := &job{libs: []library{{ID: 1, Path: lib}}}
+	j.remove(song{LibraryID: 1, Path: "A/B/01 T.mp3"}, dst)
+	j.remove(song{LibraryID: 1, Path: "A/B/01 T.flac"}, dst) // the new file itself
+	j.remove(song{LibraryID: 1, Path: "../escape.mp3"}, dst)
+	j.remove(song{LibraryID: 2, Path: "A/B/01 T.flac"}, dst)
+	if _, err := os.Stat(filepath.Join(lib, "A/B/01 T.mp3")); !errors.Is(err, os.ErrNotExist) {
+		t.Error("old file not removed")
+	}
+	if _, err := os.Stat(dst); err != nil {
+		t.Error("new file removed")
+	}
+	if strings.Join(j.Replaced, ",") != "A/B/01 T.mp3" || strings.Join(j.rescan, ",") != "1:A/B" {
+		t.Errorf("replaced %v, rescan %v", j.Replaced, j.rescan)
 	}
 }

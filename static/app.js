@@ -26,6 +26,7 @@ async function api(path, options = {}) {
 function show(article, job, library) {
   const lines = [`${job.state}${job.error ? ': ' + job.error : ''}`]
   if (job.targets.length) lines.push('', 'Imported into:', ...job.targets)
+  if (job.replaced.length) lines.push('', 'Replaced:', ...job.replaced)
   if (job.scan) lines.push(`Navidrome scan: ${job.scan}`)
   if (job.skipped.length) lines.push('', 'Skipped:', ...job.skipped)
   if (job.log.length) lines.push('', 'beets:', ...job.log)
@@ -91,6 +92,7 @@ async function start() {
         body: JSON.stringify({
           library: library.id,
           uploads,
+          replace: document.getElementById('replace').checked,
           // The sidecar starts Navidrome's scan with it once beets is done,
           // also if this page is closed by then.
           subsonic: {

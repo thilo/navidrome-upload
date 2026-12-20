@@ -35,6 +35,8 @@ select {
 }
 select:focus { outline: none; border-bottom: 2px solid var(--primary); }
 select option { background: var(--paper); }
+label.check { color: var(--fg); font-size: 14px; display: flex; align-items: center; gap: 8px; margin: 0 0 12px; }
+label.check input { accent-color: var(--primary); }
 .hint { color: var(--muted); margin: 0 0 16px; }
 #imports article { margin-top: 16px; }
 #imports h2 { font-size: 16px; font-weight: 500; margin: 0 0 4px; }

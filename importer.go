@@ -35,16 +35,21 @@ const (
 )
 
 type job struct {
-	ID      string    `json:"id"`
-	State   string    `json:"state"` // queued, running, done, failed
-	Error   string    `json:"error,omitempty"`
-	Log     []string  `json:"log"`
-	Skipped []string  `json:"skipped"`
-	Targets []string  `json:"targets"` // folders written, relative to the library
-	Scan    string    `json:"scan,omitempty"`
-	Started time.Time `json:"-"`
+	ID      string   `json:"id"`
+	State   string   `json:"state"` // queued, running, done, failed
+	Error   string   `json:"error,omitempty"`
+	Log     []string `json:"log"`
+	Skipped []string `json:"skipped"`
+	Targets []string `json:"targets"` // folders written, relative to the library
+	// Library files removed for a replacing upload, relative to their library.
+	Replaced []string  `json:"replaced"`
+	Scan     string    `json:"scan,omitempty"`
+	Started  time.Time `json:"-"`
 
 	lib     library
+	libs    []library // all of them: a replaced track can be in any
+	replace bool      // replace tracks already in a library rather than skip them
+	rescan  []string  // startScan targets of folders that lost a replaced file
 	uploads []string
 	token   string     // the importing admin's, for the duplicate check
 	scan    url.Values // their Subsonic login, for startScan
@@ -75,6 +80,7 @@ func handleImport(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Library int      `json:"library"`
 		Uploads []string `json:"uploads"`
+		Replace bool     `json:"replace"`
 		// The web UI's Subsonic token: startScan accepts no other login.
 		Subsonic struct{ U, T, S string } `json:"subsonic"`
 	}
@@ -82,7 +88,7 @@ func handleImport(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	j := &job{ID: randomID(), State: "queued", Log: []string{}, Skipped: []string{}, Targets: []string{}, Started: time.Now()}
+	j := &job{ID: randomID(), State: "queued", Log: []string{}, Skipped: []string{}, Targets: []string{}, Replaced: []string{}, Started: time.Now()}
 	for _, l := range libs {
 		if l.ID == req.Library {
 			j.lib = l
@@ -100,7 +106,7 @@ func handleImport(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	j.uploads = req.Uploads
+	j.uploads, j.libs, j.replace = req.Uploads, libs, req.Replace
 	j.token = r.Header.Get("X-ND-Authorization")
 	j.scan = url.Values{"u": {req.Subsonic.U}, "t": {req.Subsonic.T}, "s": {req.Subsonic.S}}
 	select {
@@ -133,7 +139,7 @@ func worker(log *slog.Logger) {
 		setState(j, "running", "")
 		err := runJob(j)
 		os.RemoveAll(filepath.Join(jobsDir, j.ID))
-		if len(j.Targets) > 0 {
+		if len(j.Targets)+len(j.rescan) > 0 {
 			scan := startScan(j)
 			jobsMu.Lock()
 			j.Scan = scan
@@ -228,12 +234,11 @@ func runJob(j *job) error {
 		}
 	}
 	// JSON, so that no tag can pass for another field or track.
-	listing, err := beet("export", "-l", "-f", "json", "-i", "mb_trackid,albumartist,artist,album,title,path").Output()
+	listing, err := beet("export", "-l", "-f", "json", "-i", "albumartist,artist,album,title,path").Output()
 	if err != nil {
 		return fmt.Errorf("beets export: %w", err)
 	}
 	var files []struct {
-		MBID                                    string `json:"mb_trackid"`
 		AlbumArtist, Artist, Album, Title, Path string
 	}
 	if err := json.Unmarshal(listing, &files); err != nil {
@@ -246,30 +251,35 @@ func runJob(j *job) error {
 	seen := map[string]bool{}
 	albums := map[string]string{} // out/ album folder -> library folder
 	for _, f := range files {
-		t := track{mbid: f.MBID, albumArtist: f.AlbumArtist, artist: f.Artist, album: f.Album, title: f.Title}
+		t := track{albumArtist: f.AlbumArtist, artist: f.Artist, album: f.Album, title: f.Title}
 		rel, err := filepath.Rel(out, f.Path)
 		if err != nil || !filepath.IsLocal(rel) {
 			j.skip(f.Path, "outside the import folder")
 			continue
 		}
 		key := strings.ToLower(t.artist + "\x1f" + t.album + "\x1f" + t.title)
-		switch dup, err := inLibrary(j.token, t); {
+		dups, err := inLibrary(j.token, t)
+		switch {
 		case err != nil:
 			return fmt.Errorf("duplicate check: %w", err)
-		case seen[key] || (t.mbid != "" && seen[t.mbid]):
+		case seen[key]:
 			j.skip(rel, "duplicate within this upload")
 			continue
-		case dup:
+		case len(dups) > 0 && !j.replace:
 			j.skip(rel, "already in the library")
 			continue
 		}
-		seen[key], seen[t.mbid] = true, true
+		seen[key] = true
 		dst := filepath.Join(j.lib.Path, rel)
-		if err := moveFile(f.Path, dst); errors.Is(err, os.ErrExist) {
+		if err := moveFile(f.Path, dst, j.replace); errors.Is(err, os.ErrExist) {
 			j.skip(rel, "a file with that name is already in the library")
 			continue
 		} else if err != nil {
 			return err
+		}
+		// Only once the new file is in place, so a failed move loses nothing.
+		for _, d := range dups {
+			j.remove(d, dst)
 		}
 		if _, ok := albums[filepath.Dir(f.Path)]; !ok {
 			albums[filepath.Dir(f.Path)] = filepath.Dir(dst)
@@ -281,7 +291,7 @@ func runJob(j *job) error {
 	// fetchart's cover for a MusicBrainz match follows its album, unless the
 	// library folder has one already.
 	for src, dst := range albums {
-		moveFile(filepath.Join(src, "cover.jpg"), filepath.Join(dst, "cover.jpg"))
+		moveFile(filepath.Join(src, "cover.jpg"), filepath.Join(dst, "cover.jpg"), false)
 	}
 
 	// beets moves what it imports; anything still here was not imported.
@@ -305,6 +315,9 @@ func startScan(j *job) string {
 	for _, t := range j.Targets {
 		q.Add("target", fmt.Sprintf("%d:%s", j.lib.ID, t))
 	}
+	for _, t := range j.rescan {
+		q.Add("target", t)
+	}
 	resp, err := http.Get(navidromeURL + "/rest/startScan?" + q.Encode())
 	if err != nil {
 		// Unwrapped: the outer error quotes the URL, which carries the login.
@@ -323,54 +336,72 @@ func startScan(j *job) string {
 	return "started"
 }
 
-type track struct{ mbid, albumArtist, artist, album, title string }
+type track struct{ albumArtist, artist, album, title string }
 
-// inLibrary asks Navidrome, which indexes the whole music folder however the
-// files got there, whether t is already in any library: the same MusicBrainz
-// recording, or the same title and album by the same artist.
-func inLibrary(token string, t track) (bool, error) {
-	same := func(a, b string) bool { return a != "" && strings.EqualFold(a, b) }
-	queries := []string{t.title + " " + t.album}
-	if t.mbid != "" {
-		// Navidrome's title filter also matches recording IDs exactly.
-		queries = append(queries, t.mbid)
-	}
-	for _, q := range queries {
-		if strings.TrimSpace(q) == "" {
-			continue
-		}
-		// ponytail: one page of 500 matches; a title+album shared by more
-		// songs than that could hide a duplicate.
-		u := navidromeURL + "/api/song?" + url.Values{"title": {q}, "missing": {"false"}, "_start": {"0"}, "_end": {"500"}}.Encode()
-		req, _ := http.NewRequest(http.MethodGet, u, nil)
-		req.Header.Set("X-ND-Authorization", token)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			return false, err
-		}
-		var songs []struct {
-			Title, Album, Artist, AlbumArtist string
-			MbzRecordingID                    string `json:"mbzRecordingID"`
-		}
-		err = json.NewDecoder(resp.Body).Decode(&songs)
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || err != nil {
-			return false, fmt.Errorf("navidrome answered %s", resp.Status)
-		}
-		for _, s := range songs {
-			if same(t.mbid, s.MbzRecordingID) ||
-				(same(t.title, s.Title) && same(t.album, s.Album) &&
-					(same(t.artist, s.Artist) || same(t.albumArtist, s.AlbumArtist) || same(t.artist, s.AlbumArtist))) {
-				return true, nil
-			}
-		}
-	}
-	return false, nil
+// song is a track Navidrome has, at path within library libraryId.
+type song struct {
+	Title, Album, Artist, AlbumArtist string
+	LibraryID                         int    `json:"libraryId"`
+	Path                              string `json:"path"`
 }
 
-// moveFile moves src to dst across filesystems, creating dst's folder, and
-// fails with os.ErrExist rather than replace a file.
-func moveFile(src, dst string) error {
+// remove deletes the library file of s, which dst replaces, and has its
+// folder rescanned. The path comes from Navidrome, and is used only within a
+// library this container mounts.
+func (j *job) remove(s song, dst string) {
+	for _, l := range j.libs {
+		p := filepath.Join(l.Path, s.Path)
+		if l.ID != s.LibraryID || !filepath.IsLocal(s.Path) || !strings.HasPrefix(filepath.Clean(l.Path)+"/", musicRoot) || p == dst {
+			continue
+		}
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			j.skip(s.Path, "not removed: "+err.Error())
+			return
+		}
+		jobsMu.Lock()
+		j.Replaced = append(j.Replaced, s.Path)
+		j.rescan = append(j.rescan, fmt.Sprintf("%d:%s", l.ID, filepath.Dir(s.Path)))
+		jobsMu.Unlock()
+	}
+}
+
+// inLibrary asks Navidrome, which indexes the whole music folder however the
+// files got there, which songs in any library are t: the same title and album
+// by the same artist. The same recording on another album is not t, so that
+// album gets its own copy.
+func inLibrary(token string, t track) ([]song, error) {
+	same := func(a, b string) bool { return a != "" && strings.EqualFold(a, b) }
+	q := t.title + " " + t.album
+	if strings.TrimSpace(q) == "" {
+		return nil, nil
+	}
+	// ponytail: one page of 500 matches; a title+album shared by more
+	// songs than that could hide a duplicate.
+	u := navidromeURL + "/api/song?" + url.Values{"title": {q}, "missing": {"false"}, "_start": {"0"}, "_end": {"500"}}.Encode()
+	req, _ := http.NewRequest(http.MethodGet, u, nil)
+	req.Header.Set("X-ND-Authorization", token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var songs []song
+	if err := json.NewDecoder(resp.Body).Decode(&songs); resp.StatusCode != http.StatusOK || err != nil {
+		return nil, fmt.Errorf("navidrome answered %s", resp.Status)
+	}
+	var dups []song
+	for _, s := range songs {
+		if same(t.title, s.Title) && same(t.album, s.Album) &&
+			(same(t.artist, s.Artist) || same(t.albumArtist, s.AlbumArtist) || same(t.artist, s.AlbumArtist)) {
+			dups = append(dups, s)
+		}
+	}
+	return dups, nil
+}
+
+// moveFile moves src to dst across filesystems, creating dst's folder. It
+// fails with os.ErrExist rather than replace a file, unless replace is set.
+func moveFile(src, dst string, replace bool) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -379,7 +410,13 @@ func moveFile(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	tmp := dst
+	if replace {
+		// Written beside it first, so a failed copy leaves the old file whole.
+		tmp = filepath.Join(filepath.Dir(dst), ".upload-"+filepath.Base(dst))
+		os.Remove(tmp)
+	}
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -387,8 +424,11 @@ func moveFile(src, dst string) error {
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
+	if err == nil && replace {
+		err = os.Rename(tmp, dst)
+	}
 	if err != nil {
-		os.Remove(dst)
+		os.Remove(tmp)
 		return err
 	}
 	return os.Remove(src)
